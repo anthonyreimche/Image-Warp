@@ -1,13 +1,12 @@
-// Develop panel. Collapsed (not warping) it shows just "Warp" (enter) and
-// "Clear warp". While warping it expands to the tool picker + brush sliders +
-// "Done" (Esc also finishes). Generic controls come from the shared core UI kit
-// (api.ui); the tool grid keeps a custom 2-col layout (no grid primitive in the
-// kit) but uses kit Buttons for the cells.
+// The tool grid is a CSS grid of kit Buttons: the kit has no grid primitive.
 
 import { h, R, api } from "./runtime";
 import { WARP_STRENGTH, warpStore, type WarpTool } from "./store";
 import { toolIcon } from "./icons";
 import { clearWarp } from "./persistence";
+
+/** The side padding Channel Mixer and the core panels give their content. */
+const PANEL_PADDING = { padding: 12 };
 
 const TOOLS: { id: WarpTool; label: string }[] = [
 	{ id: "push", label: "Push" },
@@ -28,7 +27,7 @@ export function WarpPanel() {
 	const store = warpStore();
 	const Slider = a.components.Slider;
 
-	const { Button, tokens } = a.ui;
+	const { Button, Stack, tokens } = a.ui;
 	const brush = a.develop.brush.defaults;
 
 	const warpActive: boolean = store((s) => s.warpActive);
@@ -45,18 +44,10 @@ export function WarpPanel() {
 		if (warpActive && !held) store.getState().setWarpActive(false);
 	}, [warpActive, held]);
 
-	// ── Collapsed: just enter-warp + clear ──────────────────────────────────────
 	if (!warpActive) {
 		return h(
-			"div",
-			{
-				style: {
-					display: "flex",
-					flexDirection: "column",
-					gap: "8px",
-					padding: "8px",
-				},
-			},
+			Stack,
+			{ gap: 8, style: PANEL_PADDING },
 			h(
 				Button,
 				{
@@ -65,7 +56,7 @@ export function WarpPanel() {
 					onClick: () => store.getState().setWarpActive(true),
 				},
 				// The mask brush's glyph, so the warp brush reads consistently.
-				h("span", { style: { fontSize: "14px", lineHeight: 1 } }, "✎"),
+				h("span", { "aria-hidden": true }, "✎"),
 				"Warp",
 			),
 			h(
@@ -76,7 +67,6 @@ export function WarpPanel() {
 		);
 	}
 
-	// ── Warping: tool grid + brush sliders + Done ───────────────────────────────
 	const toolButton = (t: { id: WarpTool; label: string }) => {
 		const selected = tool === t.id;
 		return h(
@@ -84,7 +74,9 @@ export function WarpPanel() {
 			{
 				key: t.id,
 				variant: "secondary",
+				size: "sm",
 				active: selected,
+				"aria-pressed": selected,
 				full: true,
 				title: t.label,
 				onClick: () => store.getState().setTool(t.id),
@@ -98,11 +90,9 @@ export function WarpPanel() {
 						alignItems: "center",
 						justifyContent: "center",
 						gap: "3px",
-						fontSize: "9.5px",
-						lineHeight: 1,
 					},
 				},
-				toolIcon(t.id, 17),
+				toolIcon(t.id),
 				h("span", null, t.label),
 			),
 		);
@@ -131,15 +121,8 @@ export function WarpPanel() {
 		});
 
 	return h(
-		"div",
-		{
-			style: {
-				display: "flex",
-				flexDirection: "column",
-				gap: "8px",
-				padding: "8px",
-			},
-		},
+		Stack,
+		{ gap: 8, style: PANEL_PADDING },
 
 		h(
 			"div",
@@ -162,24 +145,24 @@ export function WarpPanel() {
 			},
 		}),
 
-		slider("Size", size, 1, brush.size, (v) => store.getState().setSize(v)),
-		slider("Feather", feather, 0, brush.feather, (v) => store.getState().setFeather(v)),
-		slider("Density", density, 1, WARP_STRENGTH, (v) => store.getState().setDensity(v)),
-		slider("Pressure", pressure, 0, 1, (v) => store.getState().setPressure(v)),
-		slider("Rate", rate, 1, WARP_STRENGTH, (v) => store.getState().setRate(v)),
+		h(
+			Stack,
+			{ gap: 2 },
+			slider("Size", size, 1, brush.size, (v) => store.getState().setSize(v)),
+			slider("Feather", feather, 0, brush.feather, (v) => store.getState().setFeather(v)),
+			slider("Density", density, 1, WARP_STRENGTH, (v) => store.getState().setDensity(v)),
+			slider("Pressure", pressure, 0, 1, (v) => store.getState().setPressure(v)),
+			slider("Rate", rate, 1, WARP_STRENGTH, (v) => store.getState().setRate(v)),
+		),
 
 		h(
-			"div",
-			{ style: { marginTop: "4px" } },
-			h(
-				Button,
-				{
-					variant: "secondary",
-					full: true,
-					onClick: () => store.getState().setWarpActive(false),
-				},
-				"Done",
-			),
+			Button,
+			{
+				variant: "secondary",
+				full: true,
+				onClick: () => store.getState().setWarpActive(false),
+			},
+			"Done",
 		),
 	);
 }

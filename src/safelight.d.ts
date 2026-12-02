@@ -1,4 +1,4 @@
-// Minimal type surface SafeLight exposes to this extension. The repo-root
+// Minimal type surface Safelight exposes to this extension. The repo-root
 // `extensions/` folder is outside the main tsconfig, so this can't import
 // "@/..." — it vendors the shapes it needs. These mirror the core types in
 // src/extensions/types.ts, src/extensions/develop-host.tsx and
@@ -24,13 +24,40 @@ export type StateCreator<T> = (
   get: () => T,
 ) => T;
 
+/** One step of the open photo's history. */
+export interface EditSnapshot {
+  label: string;
+  /** The extension stage params the step shows, by qualified key. */
+  paramBag?: Record<string, unknown>;
+}
+
 export interface DevelopStoreState {
   photoId: string | null;
   params: DevelopParams;
   paramBag: Record<string, unknown>;
+  history: EditSnapshot[];
+  historyIndex: number;
   setDynParam(key: string, value: unknown): void;
   setDynParams(patch: Record<string, unknown>): void;
   commitEdit(label: string): Promise<void>;
+}
+
+/** A catalogue record, as far as the warp reads it. */
+export interface CatalogPhoto {
+  id: string;
+  /** On a virtual copy: the id of the photo whose file it shows. */
+  copyOf?: string;
+}
+
+export interface CatalogStoreState {
+  photos: CatalogPhoto[];
+}
+
+/** A photo's saved history. */
+export interface EditState {
+  photoId: string;
+  stack: EditSnapshot[];
+  currentIndex: number;
 }
 
 export interface UIStoreState {
@@ -78,8 +105,7 @@ export interface KeyActionContribution {
 export interface PanelContribution {
   id: string;
   title: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  component: any;
+  component: ComponentType;
   slot?: "develop-right" | "develop-left" | "none";
   order?: number;
   defaultDock?: {
@@ -153,6 +179,17 @@ export interface ProcessingStageContribution {
   helpers?: string;
   uniforms: UniformDeclaration[];
   textures?: TextureRequirement[];
+  presetScope?: "global" | "per-image";
+  /** Bag keys of the stage's edit that aren't uniforms, relative to the stage:
+   *  a preset carries them with its params. Needs Safelight 3.2.8. */
+  dataKeys?: string[];
+}
+
+export interface CatalogHooksContribution {
+  id: string;
+  /** Called after an edit is committed to a photo's history, in Develop or
+   *  outside it (Paste Settings, a preset applied in the Library). */
+  onEditCommit?(ctx: { photo: CatalogPhoto; editState: EditState }): Promise<void>;
 }
 
 // ── Brush ────────────────────────────────────────────────────────────────────
@@ -181,12 +218,49 @@ export interface BrushCursorProps {
     erase?: boolean;
 }
 
+export type NoticeTone = "info" | "success" | "warning" | "error";
+
+export interface NoticeOptions {
+    message: string;
+    /** info and success go by themselves; warning and error stay until dismissed. */
+    tone?: NoticeTone;
+    /** 0..1 while a run is under way, which keeps the notice up; null for none. */
+    progress?: number | null;
+}
+
+export interface NoticeHandle {
+    update(next: Partial<NoticeOptions>): void;
+    close(): void;
+}
+
 // ── API ──────────────────────────────────────────────────────────────────────
 
-// Shared core UI kit components are opaque React components; this file vendors
-// its own shapes and can't import React, so ComponentType is just `any`.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type ComponentType = any;
+// ── React ────────────────────────────────────────────────────────────────────
+// The app's React, as api.react hands it over. The extension has no React
+// package of its own to take types from, so these are the calls it makes.
+
+export interface ReactElement {
+  readonly type: unknown;
+  readonly props: unknown;
+  readonly key: string | number | null;
+}
+
+export type ReactNode = ReactElement | string | number | boolean | null | undefined | readonly ReactNode[];
+
+/** A React component: a function of its props, or one React wraps (memo,
+ *  forwardRef). Its props are the component's own, so any function fits. */
+export type ComponentType = ((props: never) => ReactNode) | object;
+
+export interface MutableRef<T> {
+  current: T;
+}
+
+export interface ReactRuntime {
+  createElement(type: string | ComponentType, props?: object | null, ...children: ReactNode[]): ReactElement;
+  useState<T>(initial: T): [T, (next: T | ((prev: T) => T)) => void];
+  useRef<T>(initial: T): MutableRef<T>;
+  useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void;
+}
 
 /** An extension's on-image tool that takes the canvas over while it is held. */
 export interface CanvasTool {
@@ -206,18 +280,20 @@ export interface CanvasTool {
 export interface SafelightAPI {
   version: 1;
   extensionId: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  react: any;
+  react: ReactRuntime;
   registerProcessingStage(c: ProcessingStageContribution): void;
   unregisterProcessingStage(id: string): void;
   setStageTexture(stageId: string, key: string, tex: StageTextureData | null, variant?: string): void;
   setStageTextureProvider(
     stageId: string,
     key: string,
-    provide: ((variant: string, signal: AbortSignal) => Promise<StageTextureData | null>) | null,
+    provide:
+      | ((variant: string, signal: AbortSignal, bag: Readonly<Record<string, unknown>>) => Promise<StageTextureData | null>)
+      | null,
   ): void;
   dropStageTextureVariants(stageId: string, key: string, variant?: string): void;
   registerPanel(c: PanelContribution): void;
+  registerCatalogHooks(c: CatalogHooksContribution): void;
   registerKeybinding(c: KeyActionContribution): void;
   registerCursor(c: CursorContribution): void;
   settings: {
@@ -225,8 +301,7 @@ export interface SafelightAPI {
     set(key: string, value: unknown): void;
     onChange(cb: (key: string, value: unknown) => void): () => void;
   };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  components: Record<string, any>;
+  components: Record<string, ComponentType>;
   ui: {
     Button: ComponentType;
     Select: ComponentType;
@@ -244,6 +319,13 @@ export interface SafelightAPI {
     Stack: ComponentType;
     tokens: Record<string, string>;
     alertDialog(options: { title: string; message: string }): Promise<void>;
+    /** Tell the person something without stopping them: a bar in the app's
+     *  bottom stack, under your extension's name, with a × to dismiss.
+     *  `info` and `success` go by themselves after a few seconds; `warning`
+     *  and `error` stay; a notice with `progress` (0..1) stays while the run
+     *  is under way. `update` changes it in place, `close` takes it down, and
+     *  core takes it down when your extension stops. Needs Safelight 3.2.8. */
+    notify(notice: string | NoticeOptions): NoticeHandle;
   };
   navigation: {
     /** The module this window shows: a popped-out window's own module, else
@@ -256,6 +338,7 @@ export interface SafelightAPI {
     create<T>(initializer: StateCreator<T>): StoreApi<T>;
     useDevelopStore: StoreApi<DevelopStoreState>;
     useUIStore: StoreApi<UIStoreState>;
+    useCatalogStore: StoreApi<CatalogStoreState>;
     [key: string]: unknown;
   };
   develop: {
@@ -265,7 +348,9 @@ export interface SafelightAPI {
       cursor: string | CursorContribution | null,
       opts?: { priority?: number },
     ): () => void;
-    putPhotoData(key: string, data: Uint8Array | null): void;
+    /** Photo `photoId`'s data, or the open photo's when left out; naming a
+     *  photo needs Safelight 3.2.8. */
+    putPhotoData(key: string, data: Uint8Array | null, photoId?: string): void;
     /** The open photo's data, or photo `photoId`'s (3.2.7). */
     getPhotoData(key: string, photoId?: string): Promise<Uint8Array | null>;
     /** Hold the develop canvas with an on-image tool, or with null let go of

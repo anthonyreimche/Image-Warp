@@ -11,7 +11,7 @@
 import { h, R, api } from "./runtime";
 import type { CanvasTool } from "./safelight";
 import { brushAction } from "./keys";
-import { warpStore } from "./store";
+import { warpStore, type WarpTool } from "./store";
 import { ENABLED_PARAM, FIELD_REV_PARAM, FIELD_SIZE } from "./warp-stage";
 import * as field from "./field";
 import { commit } from "./persistence";
@@ -20,6 +20,7 @@ export function WarpOverlay() {
   const react = R();
   const store = warpStore();
   const warpActive: boolean = store((s) => s.warpActive);
+  const tool: WarpTool = store((s) => s.tool);
   const size: number = store((s) => s.size);
   const feather: number = store((s) => s.feather);
   const previewing: boolean = store((s) => s.previewing);
@@ -28,15 +29,16 @@ export function WarpOverlay() {
   const photoId: string | null = dev((s) => s.photoId);
   // Re-render (and repaint the freeze overlay) when the warp revision changes
   // via undo/redo/photo-load.
-  const fieldRev = dev((s: { paramBag: Record<string, unknown> }) => s.paramBag[FIELD_REV_PARAM]);
+  const fieldRev = dev((s) => s.paramBag[FIELD_REV_PARAM]);
 
   const ov = api().develop.useDevelopOverlay();
   const { rect, imageRect, nonce, toImage } = ov;
 
-  const rootRef = react.useRef(null);
-  const [pointer, setPointer] = react.useState(null);
-  const freezeRef = react.useRef(null);
+  const [pointer, setPointer] = react.useState<{ x: number; y: number } | null>(null);
+  const freezeRef = react.useRef<HTMLCanvasElement | null>(null);
   const pressed = react.useRef(false);
+  /** Whether the stroke under way has changed the field. */
+  const changed = react.useRef(false);
   const raf = react.useRef(0);
   const cur = react.useRef({ lx: 0, ly: 0, u: 0, v: 0, inside: false });
   const lastDab = react.useRef({ u: 0, v: 0 });
@@ -61,7 +63,7 @@ export function WarpOverlay() {
 
   // Red wash over frozen texels so you can see what's protected while warping.
   const paintFreeze = () => {
-    const el = freezeRef.current as HTMLCanvasElement | null;
+    const el = freezeRef.current;
     if (!el) return;
     if (el.width !== FIELD_SIZE) {
       el.width = FIELD_SIZE;
@@ -92,8 +94,11 @@ export function WarpOverlay() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, nonce, fieldRev]);
 
-  const localFromEvent = (e: PointerEvent): { lx: number; ly: number } => {
-    const p = api().develop.framePoint(rootRef.current as HTMLElement, e.clientX, e.clientY);
+  type OverlayPointerEvent = PointerEvent & { currentTarget: HTMLElement };
+
+  // The handlers sit on the overlay's root, so currentTarget is the root.
+  const localFromEvent = (e: OverlayPointerEvent): { lx: number; ly: number } => {
+    const p = api().develop.framePoint(e.currentTarget, e.clientX, e.clientY);
     return { lx: p.x, ly: p.y };
   };
 
@@ -123,9 +128,10 @@ export function WarpOverlay() {
     const dirV = ddv / nDabs;
 
     if (c.inside || last.u >= 0) {
+      let dabbed = false;
       for (let i = 1; i <= nDabs; i++) {
         const t = i / nDabs;
-        field.stamp({
+        const did = field.stamp({
           tool: s.tool,
           cu: last.u + ddu * t,
           cv: last.v + ddv * t,
@@ -138,15 +144,23 @@ export function WarpOverlay() {
           dirU,
           dirV,
         });
+        dabbed = dabbed || did;
       }
       lastDab.current = { u: c.u, v: c.v };
-      field.push();
-      if (s.tool === "freeze" || s.tool === "thaw") paintFreeze();
+      if (dabbed) {
+        changed.current = true;
+        const masking = s.tool === "freeze" || s.tool === "thaw";
+        // The stage turns on with the first dab that moves the image, so the
+        // stroke renders live; the commit settles it.
+        if (!masking && dev.getState().paramBag[ENABLED_PARAM] !== 1) dev.getState().setDynParam(ENABLED_PARAM, 1);
+        field.push();
+        if (masking) paintFreeze();
+      }
     }
     raf.current = requestAnimationFrame(frame);
   };
 
-  const onDown = (e: PointerEvent & { currentTarget: HTMLElement }) => {
+  const onDown = (e: OverlayPointerEvent) => {
     if (!visible) return;
     const { lx, ly } = localFromEvent(e);
     sampleAt(lx, ly);
@@ -158,11 +172,9 @@ export function WarpOverlay() {
     } catch {
       /* no-op */
     }
-    // Arm the GPU stage so the in-progress field renders live (committed later).
-    if (dev.getState().paramBag[ENABLED_PARAM] !== 1)
-      dev.getState().setDynParam(ENABLED_PARAM, 1);
     if (store.getState().tool === "turbulence") field.reseedTurbulence();
     pressed.current = true;
+    changed.current = false;
     lastDab.current = { u: cur.current.u, v: cur.current.v };
     lastTime.current = performance.now();
     setPointer({ x: lx, y: ly });
@@ -170,14 +182,14 @@ export function WarpOverlay() {
     raf.current = requestAnimationFrame(frame);
   };
 
-  const onMove = (e: PointerEvent) => {
+  const onMove = (e: OverlayPointerEvent) => {
     if (!visible) return;
     const { lx, ly } = localFromEvent(e);
     sampleAt(lx, ly);
     setPointer({ x: lx, y: ly });
   };
 
-  const onUp = (e: PointerEvent & { currentTarget: HTMLElement }) => {
+  const onUp = (e: OverlayPointerEvent) => {
     if (!pressed.current) return;
     pressed.current = false;
     if (raf.current) cancelAnimationFrame(raf.current);
@@ -187,7 +199,7 @@ export function WarpOverlay() {
     } catch {
       /* no-op */
     }
-    if (!field.isEmpty()) void commit("Warp");
+    if (changed.current) void commit("Warp");
   };
 
   const onLeave = () => {
@@ -199,7 +211,6 @@ export function WarpOverlay() {
   return h(
     "div",
     {
-      ref: rootRef,
       onPointerDown: onDown,
       onPointerMove: onMove,
       onPointerUp: onUp,
@@ -224,7 +235,7 @@ export function WarpOverlay() {
           },
         })
       : null,
-    h(api().develop.BrushCursor, { at: previewing ? "centre" : pointer, size, feather }),
+    h(api().develop.BrushCursor, { at: previewing ? "centre" : pointer, size, feather, erase: tool === "thaw" }),
   );
 }
 

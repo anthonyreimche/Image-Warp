@@ -35,12 +35,16 @@ export function activate(api: SafelightAPI): void {
   // The warp stage, and each photo's field made on demand for frames of photos
   // that aren't open (thumbnails, exports); the open photo's is pushed as edited.
   api.registerProcessingStage(buildStage());
-  api.setStageTextureProvider(STAGE_ID, FIELD_KEY, async (photoId) => {
-    const buf = await persistence.fieldFor(photoId);
+  api.setStageTextureProvider(STAGE_ID, FIELD_KEY, async (photoId, _signal, bag) => {
+    const buf = await persistence.fieldFor(photoId, bag);
     return buf ? field.texture(buf) : null;
   });
   field.clear();
   field.push();
+  api.registerCatalogHooks({
+    id: `${ID}.fields`,
+    onEditCommit: async ({ editState }) => persistence.edited(editState),
+  });
 
   // Reflect the currently-loaded photo (if any), then keep the live field in
   // sync with photo switches and undo/redo.
@@ -54,7 +58,7 @@ export function activate(api: SafelightAPI): void {
 
   api.registerKeybinding({
     id: TOGGLE_ACTION,
-    label: "Image Warp",
+    label: "Toggle warp tool",
     category: "Develop",
     defaultCombo: "Shift+W",
     handler: () => {

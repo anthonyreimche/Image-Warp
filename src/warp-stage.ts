@@ -34,6 +34,8 @@ export function buildStage(): ProcessingStageContribution {
     name: "Image Warp",
     phase: "geometry",
     priority: 50,
+    presetScope: "per-image",
+    dataKeys: [REV_KEY, OWNER_KEY],
     uniforms: [{ key: "warpEnabled", glslType: "float", default: 0 }],
     textures: [
       { key: FIELD_KEY, kind: "dynamic", width: FIELD_SIZE, height: FIELD_SIZE, format: "rgba16f", perPhoto: true },
@@ -42,9 +44,21 @@ export function buildStage(): ProcessingStageContribution {
   };
 }
 
+const REV_KEY = "fieldRev";
+const OWNER_KEY = "fieldOwner";
+
 /** Qualified paramBag key for the enable uniform (what setDynParam expects). */
 export const ENABLED_PARAM = `${STAGE_ID}.warpEnabled`;
 /** Descriptor-less paramBag key carrying the persisted field revision token.
  *  Not a declared uniform, so it never binds to GLSL, but it round-trips through
- *  the sidecar JSON and participates in undo/redo for free. */
-export const FIELD_REV_PARAM = `${STAGE_ID}.fieldRev`;
+ *  the sidecar JSON and participates in undo/redo for free. A data key, so a
+ *  preset with Image Warp ticked carries it with warpEnabled: carrying the
+ *  switch alone would turn off the warp of a photo it is applied to while its
+ *  step still names that warp. */
+export const FIELD_REV_PARAM = `${STAGE_ID}.${REV_KEY}`;
+/** Descriptor-less paramBag key naming the photo whose sidecars hold the
+ *  revision fieldRev names. Pasted settings carry another photo's fieldRev
+ *  without its sidecars, and revisions are numbered per session, so a revision
+ *  stamped for another photo shows no warp rather than this photo's step of the
+ *  same number. */
+export const FIELD_OWNER_PARAM = `${STAGE_ID}.${OWNER_KEY}`;

@@ -15,7 +15,6 @@ function R() {
 	if (!_react) throw new Error("[image-warp] runtime used before activate()");
 	return _react;
 }
-/** createElement shorthand. */
 function h(type, props, ...children) {
 	return R().createElement(type, props, ...children);
 }
@@ -74,6 +73,8 @@ function buildStage() {
 		name: "Image Warp",
 		phase: "geometry",
 		priority: 50,
+		presetScope: "per-image",
+		dataKeys: [REV_KEY, OWNER_KEY],
 		uniforms: [{
 			key: "warpEnabled",
 			glslType: "float",
@@ -90,28 +91,44 @@ function buildStage() {
 		glsl: WARP_GLSL
 	};
 }
+const REV_KEY = "fieldRev";
+const OWNER_KEY = "fieldOwner";
 /** Qualified paramBag key for the enable uniform (what setDynParam expects). */
 const ENABLED_PARAM = `${STAGE_ID}.warpEnabled`;
 /** Descriptor-less paramBag key carrying the persisted field revision token.
 *  Not a declared uniform, so it never binds to GLSL, but it round-trips through
-*  the sidecar JSON and participates in undo/redo for free. */
-const FIELD_REV_PARAM = `${STAGE_ID}.fieldRev`;
+*  the sidecar JSON and participates in undo/redo for free. A data key, so a
+*  preset with Image Warp ticked carries it with warpEnabled: carrying the
+*  switch alone would turn off the warp of a photo it is applied to while its
+*  step still names that warp. */
+const FIELD_REV_PARAM = `${STAGE_ID}.${REV_KEY}`;
+/** Descriptor-less paramBag key naming the photo whose sidecars hold the
+*  revision fieldRev names. Pasted settings carry another photo's fieldRev
+*  without its sidecars, and revisions are numbered per session, so a revision
+*  stamped for another photo shows no warp rather than this photo's step of the
+*  same number. */
+const FIELD_OWNER_PARAM = `${STAGE_ID}.${OWNER_KEY}`;
 //#endregion
 //#region src/field.ts
 const N = 256;
 const COUNT = N * N;
 const field = new Float32Array(COUNT * 4);
 let texVersion = 1;
-let empty = true;
 function getField() {
 	return field;
 }
+/** Whether nothing is warped or frozen. */
 function isEmpty() {
-	return empty;
+	for (let i = 0; i < field.length; i += 4) if (field[i] !== 0 || field[i + 1] !== 0 || field[i + 2] !== 0) return false;
+	return true;
+}
+/** Whether anything is displaced: a frozen region alone moves nothing. */
+function hasWarp() {
+	for (let i = 0; i < field.length; i += 4) if (field[i] !== 0 || field[i + 1] !== 0) return true;
+	return false;
 }
 function clear() {
 	field.fill(0);
-	empty = true;
 }
 /** Replace the whole field from a decoded buffer (length COUNT*4). */
 function setFrom(buf) {
@@ -120,7 +137,6 @@ function setFrom(buf) {
 		field.fill(0);
 		field.set(buf.subarray(0, Math.min(buf.length, field.length)));
 	}
-	empty = false;
 }
 /** The photo whose variant holds the field as the brush edits it. */
 let shownFor = null;
@@ -155,6 +171,7 @@ const TWIRL_K = 5;
 const PUCKER_K = 10;
 const RELAX_K = 8;
 const TURB_K = .6;
+const RESTORED = 1e-5;
 let turbSeed = 1;
 function reseedTurbulence() {
 	turbSeed = turbSeed * 1664525 + 1013904223 >>> 0;
@@ -180,18 +197,19 @@ function noise(u, v, s) {
 	const sy = ty * ty * (3 - 2 * ty);
 	return (a * (1 - sx) + b * sx) * (1 - sy) + (c * (1 - sx) + d * sx) * sy;
 }
+/** Stamp one dab of `o.tool` into the field: whether it changed anything. */
 function stamp(o) {
 	const { tool, cu, cv, rv, aspect, hardness, density, pressure } = o;
-	if (rv <= 0) return;
+	if (rv <= 0) return false;
 	const rU = rv / aspect;
 	const rV = rv;
 	const gx0 = Math.max(0, Math.floor((cu - rU) * N));
 	const gx1 = Math.min(N - 1, Math.ceil((cu + rU) * N));
 	const gy0 = Math.max(0, Math.floor((cv - rV) * N));
 	const gy1 = Math.min(N - 1, Math.ceil((cv + rV) * N));
-	if (gx1 < gx0 || gy1 < gy0) return;
+	if (gx1 < gx0 || gy1 < gy0) return false;
 	const twirlSign = tool === "twirl-cw" ? 1 : -1;
-	let touched = false;
+	let changed = false;
 	for (let gy = gy0; gy <= gy1; gy++) {
 		const gv = (gy + .5) / N;
 		const ry = gv - cv;
@@ -204,18 +222,19 @@ function stamp(o) {
 			if (fall <= 0) continue;
 			const idx = (gy * N + gx) * 4;
 			const freeze = field[idx + 2];
-			if (tool === "freeze") {
-				field[idx + 2] = clamp01(freeze + fall * density * Math.max(o.flow, .04));
-				touched = true;
-				continue;
-			}
-			if (tool === "thaw") {
-				field[idx + 2] = clamp01(freeze - fall * density * Math.max(o.flow, .04));
-				touched = true;
+			if (tool === "freeze" || tool === "thaw") {
+				const step = fall * density * Math.max(o.flow, .04);
+				const next = clamp01(tool === "freeze" ? freeze + step : freeze - step);
+				if (next !== freeze) {
+					field[idx + 2] = next;
+					changed = true;
+				}
 				continue;
 			}
 			const w = fall * density * pressure * (1 - freeze);
 			if (w <= 0) continue;
+			const u0 = field[idx];
+			const v0 = field[idx + 1];
 			switch (tool) {
 				case "push":
 					field[idx] += -o.dirU * w;
@@ -252,8 +271,8 @@ function stamp(o) {
 				}
 				case "reconstruct": {
 					const k = clamp01(w * o.flow * RELAX_K);
-					field[idx] += (0 - field[idx]) * k;
-					field[idx + 1] += (0 - field[idx + 1]) * k;
+					field[idx] = restored(field[idx] * (1 - k));
+					field[idx + 1] = restored(field[idx + 1] * (1 - k));
 					break;
 				}
 				case "smooth": {
@@ -265,10 +284,13 @@ function stamp(o) {
 					break;
 				}
 			}
-			touched = true;
+			if (field[idx] !== u0 || field[idx + 1] !== v0) changed = true;
 		}
 	}
-	if (touched) empty = false;
+	return changed;
+}
+function restored(d) {
+	return Math.abs(d) < RESTORED ? 0 : d;
 }
 function avg(gx, gy, ch) {
 	let sum = 0;
@@ -295,35 +317,94 @@ function clamp01(v) {
 }
 const MAGIC = 1230459472;
 const HEADER = 12;
+const WORDS = COUNT * 3;
+/** The field's halves, plane by plane. */
+function halves() {
+	const out = new Uint16Array(WORDS);
+	for (let i = 0; i < COUNT; i++) {
+		const s = i * 4;
+		out[i] = f32ToF16(field[s]);
+		out[COUNT + i] = f32ToF16(field[s + 1]);
+		out[2 * COUNT + i] = f32ToF16(field[s + 2]);
+	}
+	return out;
+}
+/** Signed zero is a displacement of none: it runs with the zeros. */
+const isZero = (h) => (h & 32767) === 0;
 function serialize(rev) {
-	const out = /* @__PURE__ */ new Uint8Array(393228);
+	const words = halves();
+	const runs = [];
+	let bodyBytes = 0;
+	let i = 0;
+	while (i < WORDS) {
+		const zeroStart = i;
+		while (i < WORDS && isZero(words[i])) i++;
+		const from = i;
+		while (i < WORDS && !isZero(words[i])) i++;
+		runs.push({
+			zeros: from - zeroStart,
+			from,
+			literals: i - from
+		});
+		bodyBytes += 8 + (i - from) * 2;
+	}
+	const out = new Uint8Array(HEADER + bodyBytes);
 	const dv = new DataView(out.buffer);
 	dv.setUint32(0, MAGIC, false);
-	out[4] = 1;
+	out[4] = 2;
 	out[5] = 3;
 	dv.setUint16(6, N, true);
 	dv.setUint32(8, rev >>> 0, true);
 	let o = HEADER;
-	for (let i = 0; i < COUNT; i++) {
-		const s = i * 4;
-		dv.setUint16(o, f32ToF16(field[s]), true);
-		o += 2;
-		dv.setUint16(o, f32ToF16(field[s + 1]), true);
-		o += 2;
-		dv.setUint16(o, f32ToF16(field[s + 2]), true);
-		o += 2;
+	for (const { zeros, from, literals } of runs) {
+		dv.setUint32(o, zeros, true);
+		dv.setUint32(o + 4, literals, true);
+		o += 8;
+		for (let k = 0; k < literals; k++, o += 2) dv.setUint16(o, words[from + k], true);
 	}
 	return out;
 }
-/** Decode a serialized field, or null if the bytes aren't a field of this size. */
+/** Decode a serialized field, or null if the bytes aren't a whole field of
+*  this size. */
 function parse(bytes) {
 	if (bytes.length < HEADER) return null;
 	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	if (dv.getUint32(0, false) !== MAGIC) return null;
-	if (bytes[4] !== 1 || bytes[5] !== 3) return null;
-	if (dv.getUint16(6, true) !== N) return null;
+	if (bytes[5] !== 3 || dv.getUint16(6, true) !== N) return null;
 	const rev = dv.getUint32(8, true);
-	if (bytes.length < 393228) return null;
+	const buf = bytes[4] === 2 ? parseRuns(dv) : bytes[4] === 1 ? parseInterleaved(dv) : null;
+	return buf ? {
+		rev,
+		buf,
+		legacy: bytes[4] === 1
+	} : null;
+}
+function parseRuns(dv) {
+	const words = new Uint16Array(WORDS);
+	let w = 0;
+	let o = HEADER;
+	while (w < WORDS) {
+		if (o + 8 > dv.byteLength) return null;
+		const zeros = dv.getUint32(o, true);
+		const literals = dv.getUint32(o + 4, true);
+		o += 8;
+		if (zeros > WORDS - w || literals > WORDS - w - zeros) return null;
+		if (o + literals * 2 > dv.byteLength) return null;
+		w += zeros;
+		for (let k = 0; k < literals; k++, o += 2) words[w++] = dv.getUint16(o, true);
+	}
+	if (o !== dv.byteLength) return null;
+	const buf = new Float32Array(COUNT * 4);
+	for (let i = 0; i < COUNT; i++) {
+		const s = i * 4;
+		buf[s] = f16ToF32(words[i]);
+		buf[s + 1] = f16ToF32(words[COUNT + i]);
+		buf[s + 2] = f16ToF32(words[2 * COUNT + i]);
+	}
+	return buf;
+}
+function parseInterleaved(dv) {
+	if (dv.byteLength < 393228) return null;
 	const buf = new Float32Array(COUNT * 4);
 	let o = HEADER;
 	for (let i = 0; i < COUNT; i++) {
@@ -335,10 +416,7 @@ function parse(bytes) {
 		buf[s + 2] = f16ToF32(dv.getUint16(o, true));
 		o += 2;
 	}
-	return {
-		rev,
-		buf
-	};
+	return buf;
 }
 const f32 = /* @__PURE__ */ new Float32Array(1);
 const i32 = new Int32Array(f32.buffer);
@@ -387,21 +465,77 @@ function f16ToF32(h) {
 }
 //#endregion
 //#region src/persistence.ts
+const CURRENT_KEY = "warpField";
+const stepKey = (rev) => `${CURRENT_KEY}-r${rev}`;
+const LEGACY_KEY = `${CURRENT_KEY}-legacy`;
+const noWarp = (photoId) => ({
+	owner: photoId,
+	rev: 0
+});
+const stepId = (step) => step.rev === 0 ? "0" : `${step.owner}:${step.rev}`;
+/** Photo `photoId` showing `step`. */
+const viewKey = (photoId, step) => `${photoId}|${stepId(step)}`;
 const MEMO_MAX = 64;
 const memo = /* @__PURE__ */ new Map();
 let revCounter = 0;
-/** The revision each photo opened this session was last shown at (0: no warp),
-*  which a frame of it draws when it is no longer open (fieldFor). */
-const shownRev = /* @__PURE__ */ new Map();
-/** Last (photoId, rev) we've reflected into the live field — guards the
-*  subscription from reloading a state we already show (e.g. our own commit). */
+/** The step each photo opened this session was last shown at, which a frame
+*  of it draws when it is no longer open (fieldFor), or the step an edit made
+*  outside Develop since moved it to. */
+const shown = /* @__PURE__ */ new Map();
+/** The step each photo's field was last made from for a frame (fieldFor),
+*  which Safelight keeps until it is let go. */
+const madeFrom = /* @__PURE__ */ new Map();
+/** The revision each photo's CURRENT_KEY sidecar holds, where known (0: none). */
+const savedRev = /* @__PURE__ */ new Map();
+/** The revision each photo's LEGACY_KEY sidecar holds, where known. */
+const legacyRev = /* @__PURE__ */ new Map();
+/** The viewKey last reflected into the live field — guards the subscription
+*  from reloading a state we already show (e.g. our own commit). */
 let appliedKey = "";
+/** The viewKey whose sidecars are being read, while they are. */
+let readingKey = "";
 function devStore() {
 	return api().stores.useDevelopStore;
 }
-function currentRev() {
-	const v = devStore().getState().paramBag[FIELD_REV_PARAM];
+function rawRevOf(paramBag) {
+	const v = paramBag?.[FIELD_REV_PARAM];
 	return typeof v === "number" ? v : 0;
+}
+let roots = null;
+/** The photo whose image photo `id` shows: its master for a virtual copy. */
+function rootOf(id) {
+	const photos = api().stores.useCatalogStore.getState().photos;
+	if (roots?.photos !== photos) roots = {
+		photos,
+		of: new Map(photos.map((p) => [p.id, p.copyOf ?? p.id]))
+	};
+	return roots.of.get(id) ?? id;
+}
+/** Whether another photo shows photo `photoId`'s image: its master or a
+*  virtual copy, whose histories can name its steps. */
+function hasCopies(photoId) {
+	const root = rootOf(photoId);
+	return roots?.photos.some((p) => p.id !== photoId && (p.copyOf ?? p.id) === root) ?? false;
+}
+/** The step `paramBag` shows on photo `photoId`. A bag saved before
+*  fieldOwner existed names one of the photo's own. */
+function stepOf(paramBag, photoId) {
+	const owner = paramBag?.[FIELD_OWNER_PARAM];
+	const rev = rawRevOf(paramBag);
+	if (owner === void 0 || owner === photoId) return {
+		owner: photoId,
+		rev
+	};
+	if (typeof owner === "string" && rootOf(owner) === rootOf(photoId)) return {
+		owner,
+		rev
+	};
+	return noWarp(photoId);
+}
+/** The open photo's viewKey; "" with none open. */
+function currentKey() {
+	const { paramBag, photoId } = devStore().getState();
+	return photoId ? viewKey(photoId, stepOf(paramBag, photoId)) : "";
 }
 function memoSet(key, buf) {
 	memo.set(key, buf);
@@ -410,39 +544,84 @@ function memoSet(key, buf) {
 		if (oldest !== void 0) memo.delete(oldest);
 	}
 }
+/** Make photo `photoId`'s current field revision `rev` (`bytes`; null for none). */
+function saveCurrent(photoId, rev, bytes) {
+	api().develop.putPhotoData(CURRENT_KEY, bytes, photoId);
+	savedRev.set(photoId, rev);
+}
+/** The revisions of this photo's own sidecars that `steps` show. */
+function historyRevs(steps, photoId) {
+	const own = steps.map((s) => stepOf(s.paramBag, photoId)).filter((step) => step.owner === photoId);
+	return new Set(own.map((step) => step.rev));
+}
+/** A revision above every one this session and the open photo's history hold,
+*  so a new step never reuses a redo branch's number. */
+function nextRev() {
+	for (const step of devStore().getState().history) revCounter = Math.max(revCounter, rawRevOf(step.paramBag));
+	return ++revCounter;
+}
+/** Delete the sidecars of the steps past the history's current one, which the
+*  commit about to happen replaces, unless an earlier step shares them, and
+*  the kept 1.2.0 field once no step left in the history is one of its. A
+*  photo with a master or virtual copies keeps them: their histories can name
+*  its steps. */
+function dropRedoBranch(photoId) {
+	if (hasCopies(photoId)) return;
+	const { history, historyIndex } = devStore().getState();
+	const kept = historyRevs(history.slice(0, historyIndex + 1), photoId);
+	for (const rev of historyRevs(history.slice(historyIndex + 1), photoId)) if (rev !== 0 && !kept.has(rev)) api().develop.putPhotoData(stepKey(rev), null, photoId);
+	const legacy = legacyRev.get(photoId);
+	if (legacy !== void 0 && ![...kept].some((rev) => rev !== 0 && rev <= legacy)) {
+		api().develop.putPhotoData(LEGACY_KEY, null, photoId);
+		legacyRev.delete(photoId);
+	}
+}
 /** Commit the current field as a new revision: store it, point the photo at it,
 *  and checkpoint history. Call at the end of a stroke (or a panel action). */
 async function commit(label) {
 	const photoId = devStore().getState().photoId;
 	if (!photoId) return;
-	const rev = ++revCounter;
-	const key = `${photoId}:${rev}`;
-	memoSet(key, getField().slice());
-	appliedKey = key;
-	shownRev.set(photoId, rev);
-	api().develop.putPhotoData("warpField", serialize(rev));
+	const rev = nextRev();
+	const step = {
+		owner: photoId,
+		rev
+	};
+	memoSet(stepId(step), getField().slice());
+	appliedKey = viewKey(photoId, step);
+	readingKey = "";
+	shown.set(photoId, step);
+	const bytes = serialize(rev);
+	api().develop.putPhotoData(stepKey(rev), bytes, photoId);
+	saveCurrent(photoId, rev, bytes);
+	dropRedoBranch(photoId);
 	devStore().getState().setDynParams({
 		[FIELD_REV_PARAM]: rev,
-		[ENABLED_PARAM]: isEmpty() ? 0 : 1
+		[FIELD_OWNER_PARAM]: photoId,
+		[ENABLED_PARAM]: hasWarp() ? 1 : 0
 	});
 	await devStore().getState().commitEdit(label);
 }
-/** Wipe the warp on the current photo and checkpoint it. */
+/** Wipe the warp on the current photo and checkpoint it, unless it has none.
+*  The cleared steps keep their sidecars, so undoing the clear brings them back. */
 async function clearWarp() {
-	const photoId = devStore().getState().photoId;
+	const { photoId, paramBag } = devStore().getState();
 	if (!photoId) return;
+	const step = stepOf(paramBag, photoId);
+	if (step.rev === 0) return;
+	const shownKey = viewKey(photoId, step);
+	if (appliedKey === shownKey && readingKey !== shownKey && isEmpty()) return;
 	clear();
 	push();
-	const rev = ++revCounter;
-	appliedKey = `${photoId}:${rev}`;
-	memoSet(appliedKey, getField().slice());
-	shownRev.set(photoId, 0);
-	api().develop.putPhotoData("warpField", null);
+	appliedKey = viewKey(photoId, noWarp(photoId));
+	readingKey = "";
+	shown.set(photoId, noWarp(photoId));
+	saveCurrent(photoId, 0, null);
+	dropRedoBranch(photoId);
 	devStore().getState().setDynParams({
-		[FIELD_REV_PARAM]: rev,
+		[FIELD_REV_PARAM]: 0,
 		[ENABLED_PARAM]: 0
 	});
-	await devStore().getState().commitEdit("Clear Warp");
+	await devStore().getState().commitEdit("Clear warp");
 }
 /** Reflect the current photo + its fieldRev into the live field + GPU texture.
 *  Idempotent; safe to call often. */
@@ -452,69 +631,161 @@ function sync() {
 		clear();
 		push();
 		appliedKey = "";
+		readingKey = "";
 		return;
 	}
-	const rev = currentRev();
-	const key = `${photoId}:${rev}`;
+	const bag = devStore().getState().paramBag;
+	const step = stepOf(bag, photoId);
+	const { rev } = step;
+	const own = step.owner === photoId;
+	const key = viewKey(photoId, step);
 	if (key === appliedKey) return;
-	shownRev.set(photoId, rev);
+	shown.set(photoId, step);
+	appliedKey = key;
+	readingKey = "";
 	if (rev === 0) {
 		clear();
 		push();
-		appliedKey = key;
+		const saved = savedRev.get(photoId);
+		if (saved !== void 0 && saved !== 0) saveCurrent(photoId, 0, null);
 		return;
 	}
 	revCounter = Math.max(revCounter, rev);
-	const cached = memo.get(key);
+	const cached = memo.get(stepId(step));
 	if (cached) {
 		setFrom(cached);
 		push();
-		appliedKey = key;
+		if (own && savedRev.get(photoId) !== rev) saveCurrent(photoId, rev, serialize(rev));
 		return;
 	}
-	appliedKey = key;
+	readingKey = key;
 	clear();
 	push();
-	const current = () => devStore().getState().photoId === photoId && currentRev() === rev;
-	api().develop.getPhotoData("warpField").then((bytes) => {
+	const current = () => currentKey() === key;
+	const warpOn = bag[ENABLED_PARAM] !== 0;
+	const owned = bag[FIELD_OWNER_PARAM] === photoId;
+	(own ? readStep(photoId, rev, warpOn, owned) : readShared(step, warpOn)).then((found) => {
 		if (!current()) return;
-		const parsed = bytes ? parse(bytes) : null;
-		if (parsed && parsed.rev === rev) {
-			memoSet(key, parsed.buf.slice());
-			setFrom(parsed.buf);
-			push();
-		}
+		if (readingKey === key) readingKey = "";
+		if (found.savedRev !== void 0) savedRev.set(photoId, found.savedRev);
+		if (found.missing) warnUnread(photoId, step);
+		if (!found.buf) return;
+		memoSet(stepId(step), found.buf.slice());
+		setFrom(found.buf);
+		push();
+		if (found.write) saveCurrent(photoId, rev, found.write);
 	}).catch((err) => {
 		console.error("[image-warp] couldn't read the photo's warp", err);
 		if (!current()) return;
-		api().ui.alertDialog({
-			title: "Image Warp",
-			message: "Couldn't read the warp saved with this photo, so it's showing without it. A new warp stroke replaces the saved one."
-		});
+		if (readingKey === key) readingKey = "";
+		warnUnread(photoId, step);
 	});
 }
-/** The field a frame of photo `photoId` draws when it isn't the open one: the
-*  revision it was last shown at this session, else the one saved with it;
-*  null for none. Never the open photo's. */
-async function fieldFor(photoId) {
-	const rev = shownRev.get(photoId);
-	if (rev === 0) return null;
-	const kept = rev === void 0 ? void 0 : memo.get(`${photoId}:${rev}`);
-	if (kept) return kept;
-	const bytes = await api().develop.getPhotoData("warpField", photoId);
-	const parsed = bytes ? parse(bytes) : null;
-	return parsed && (rev === void 0 || parsed.rev === rev) ? parsed.buf : null;
+/** Tell the person photo `photoId` shows `step` without its warp. A step of
+*  another photo's leaves that photo's sidecar alone: a new stroke makes a
+*  step of this photo's own. */
+function warnUnread(photoId, step) {
+	api().ui.notify({
+		message: unreadMessage(photoId, step),
+		tone: "warning"
+	});
 }
-/** Subscribe to develop-store changes; resync whenever the photo or its
-*  fieldRev token changes (photo switch, undo, redo, preset, reload). */
+function unreadMessage(photoId, step) {
+	if (step.owner === photoId) return "Couldn't read the warp saved with this photo, so it's showing without it. A new warp stroke replaces the saved one.";
+	const [from, whose] = step.owner === rootOf(photoId) ? ["the master photo", "the master's"] : ["a virtual copy of this photo", "the copy's"];
+	return `Couldn't read the warp this step takes from ${from}, so it's showing without it. A new warp stroke makes a warp of this photo's own and leaves ${whose} as it is.`;
+}
+/** Revision `rev` of photo `photoId`'s field, read from its sidecars. A step
+*  saved before each step had a sidecar of its own (Image Warp 1.2.0 and
+*  earlier) shows the last field that version saved, unless it turned the
+*  warp off. `owned`: the step is stamped as this photo's. */
+async function readStep(photoId, rev, warpOn, owned) {
+	const read = (key) => api().develop.getPhotoData(key, photoId);
+	const currentBytes = await read(CURRENT_KEY);
+	const saved = currentBytes ? parse(currentBytes) : null;
+	const found = (buf, write, missing = false) => ({
+		buf,
+		write,
+		savedRev: saved ? saved.rev : 0,
+		missing
+	});
+	if (currentBytes && saved?.legacy) await keepLegacy(photoId, saved.rev, currentBytes);
+	if (saved && saved.rev === rev) return found(saved.buf, null);
+	const stepBytes = await read(stepKey(rev));
+	const step = stepBytes ? parse(stepBytes) : null;
+	if (stepBytes && step && step.rev === rev) return found(step.buf, stepBytes);
+	if (!warpOn) return found(null, null);
+	const legacyBytes = await read(LEGACY_KEY);
+	const legacy = legacyBytes ? parse(legacyBytes) : null;
+	if (!legacy || rev > legacy.rev) return found(null, null, owned || currentBytes !== null || stepBytes !== null || legacyBytes !== null);
+	legacyRev.set(photoId, legacy.rev);
+	return found(legacy.buf, legacy.rev === rev ? legacyBytes : null);
+}
+/** `step` of another photo showing the same image (a virtual copy's master,
+*  or another copy), read from that photo's step sidecar. The current field
+*  sidecar holds only the photo's own steps, so it is left alone. */
+async function readShared(step, warpOn) {
+	const bytes = await api().develop.getPhotoData(stepKey(step.rev), step.owner);
+	const parsed = bytes ? parse(bytes) : null;
+	const buf = parsed && parsed.rev === step.rev ? parsed.buf : null;
+	return {
+		buf,
+		write: null,
+		missing: buf === null && warpOn
+	};
+}
+/** Copy a current field Image Warp 1.2.0 or earlier saved (`bytes`, at
+*  revision `rev`) to LEGACY_KEY, unless it already holds it. */
+async function keepLegacy(photoId, rev, bytes) {
+	if (legacyRev.get(photoId) === rev) return;
+	const keptBytes = await api().develop.getPhotoData(LEGACY_KEY, photoId);
+	const kept = keptBytes ? parse(keptBytes) : null;
+	if (!kept || kept.rev !== rev) api().develop.putPhotoData(LEGACY_KEY, bytes, photoId);
+	legacyRev.set(photoId, rev);
+}
+/** The field a frame of photo `photoId` (whose param bag is `bag`, where known)
+*  draws when it isn't the open one: the step it was last shown at this
+*  session, else the one saved with it; null for none, as for a bag naming
+*  no warp or an unrelated photo's step. Never the open photo's. */
+async function fieldFor(photoId, bag) {
+	const named = bag ? stepOf(bag, photoId) : void 0;
+	if (named) madeFrom.set(photoId, stepId(named));
+	if (named?.rev === 0) return null;
+	const step = shown.get(photoId) ?? (named && named.owner !== photoId ? named : void 0);
+	if (step?.rev === 0) return null;
+	const kept = step ? memo.get(stepId(step)) : void 0;
+	if (kept) return kept;
+	if (step && step.owner !== photoId) return (await readShared(step, false)).buf;
+	const rev = step?.rev;
+	const bytes = await api().develop.getPhotoData(CURRENT_KEY, photoId);
+	const parsed = bytes ? parse(bytes) : null;
+	if (rev === void 0 || parsed && parsed.rev === rev) return parsed ? parsed.buf : null;
+	const stepBytes = await api().develop.getPhotoData(stepKey(rev), photoId);
+	const saved = stepBytes ? parse(stepBytes) : null;
+	return saved && saved.rev === rev ? saved.buf : null;
+}
+/** An edit committed to a photo outside Develop (Paste Settings or a preset
+*  in the Library, a batch): when it changes the photo's warp, the field
+*  Safelight keeps for the photo's thumbnails and exports is let go, to be
+*  made again from the edit. The open photo's is Develop's (sync). */
+function edited(editState) {
+	const { photoId } = editState;
+	if (photoId === devStore().getState().photoId) return;
+	const step = stepOf(editState.stack[editState.currentIndex]?.paramBag, photoId);
+	if (shown.has(photoId)) shown.set(photoId, step);
+	const made = madeFrom.get(photoId);
+	if (made === void 0 || made === stepId(step)) return;
+	madeFrom.delete(photoId);
+	api().dropStageTextureVariants(STAGE_ID, FIELD_KEY, photoId);
+}
+/** Subscribe to develop-store changes; resync whenever the photo or the step
+*  its warp shows changes (photo switch, undo, redo, preset, reload). */
 function subscribe() {
-	let lastPhoto = devStore().getState().photoId;
-	let lastRev = currentRev();
+	let last = currentKey();
 	return devStore().subscribe((s) => {
-		const rev = typeof s.paramBag[FIELD_REV_PARAM] === "number" ? s.paramBag[FIELD_REV_PARAM] : 0;
-		if (s.photoId === lastPhoto && rev === lastRev) return;
-		lastPhoto = s.photoId;
-		lastRev = rev;
+		const key = s.photoId ? viewKey(s.photoId, stepOf(s.paramBag, s.photoId)) : "";
+		if (key === last) return;
+		last = key;
 		sync();
 	});
 }
@@ -544,6 +815,7 @@ function WarpOverlay() {
 	const react = R();
 	const store = warpStore();
 	const warpActive = store((s) => s.warpActive);
+	const tool = store((s) => s.tool);
 	const size = store((s) => s.size);
 	const feather = store((s) => s.feather);
 	const previewing = store((s) => s.previewing);
@@ -551,10 +823,11 @@ function WarpOverlay() {
 	const photoId = dev((s) => s.photoId);
 	const fieldRev = dev((s) => s.paramBag[FIELD_REV_PARAM]);
 	const { rect, imageRect, nonce, toImage } = api().develop.useDevelopOverlay();
-	const rootRef = react.useRef(null);
 	const [pointer, setPointer] = react.useState(null);
 	const freezeRef = react.useRef(null);
 	const pressed = react.useRef(false);
+	/** Whether the stroke under way has changed the field. */
+	const changed = react.useRef(false);
 	const raf = react.useRef(0);
 	const cur = react.useRef({
 		lx: 0,
@@ -612,7 +885,7 @@ function WarpOverlay() {
 		fieldRev
 	]);
 	const localFromEvent = (e) => {
-		const p = api().develop.framePoint(rootRef.current, e.clientX, e.clientY);
+		const p = api().develop.framePoint(e.currentTarget, e.clientX, e.clientY);
 		return {
 			lx: p.x,
 			ly: p.y
@@ -649,9 +922,10 @@ function WarpOverlay() {
 		const dirU = ddu / nDabs;
 		const dirV = ddv / nDabs;
 		if (c.inside || last.u >= 0) {
+			let dabbed = false;
 			for (let i = 1; i <= nDabs; i++) {
 				const t = i / nDabs;
-				stamp({
+				const did = stamp({
 					tool: s.tool,
 					cu: last.u + ddu * t,
 					cv: last.v + ddv * t,
@@ -664,13 +938,19 @@ function WarpOverlay() {
 					dirU,
 					dirV
 				});
+				dabbed = dabbed || did;
 			}
 			lastDab.current = {
 				u: c.u,
 				v: c.v
 			};
-			push();
-			if (s.tool === "freeze" || s.tool === "thaw") paintFreeze();
+			if (dabbed) {
+				changed.current = true;
+				const masking = s.tool === "freeze" || s.tool === "thaw";
+				if (!masking && dev.getState().paramBag[ENABLED_PARAM] !== 1) dev.getState().setDynParam(ENABLED_PARAM, 1);
+				push();
+				if (masking) paintFreeze();
+			}
 		}
 		raf.current = requestAnimationFrame(frame);
 	};
@@ -684,9 +964,9 @@ function WarpOverlay() {
 		try {
 			e.currentTarget.setPointerCapture(e.pointerId);
 		} catch {}
-		if (dev.getState().paramBag[ENABLED_PARAM] !== 1) dev.getState().setDynParam(ENABLED_PARAM, 1);
 		if (store.getState().tool === "turbulence") reseedTurbulence();
 		pressed.current = true;
+		changed.current = false;
 		lastDab.current = {
 			u: cur.current.u,
 			v: cur.current.v
@@ -716,14 +996,13 @@ function WarpOverlay() {
 		try {
 			e.currentTarget.releasePointerCapture(e.pointerId);
 		} catch {}
-		if (!isEmpty()) commit("Warp");
+		if (changed.current) commit("Warp");
 	};
 	const onLeave = () => {
 		if (!pressed.current) setPointer(null);
 	};
 	if (!visible) return null;
 	return h("div", {
-		ref: rootRef,
 		onPointerDown: onDown,
 		onPointerMove: onMove,
 		onPointerUp: onUp,
@@ -747,7 +1026,8 @@ function WarpOverlay() {
 	}) : null, h(api().develop.BrushCursor, {
 		at: previewing ? "centre" : pointer,
 		size,
-		feather
+		feather,
+		erase: tool === "thaw"
 	}));
 }
 /** The tool held while the warp is armed. Develop's brush shortcuts set the
@@ -761,6 +1041,7 @@ const WARP_TOOL = {
 };
 //#endregion
 //#region src/icons.ts
+/** Icons are sized in em, so they grow with the text beside them. */
 function svg(size, ...children) {
 	return h("svg", {
 		width: size,
@@ -778,18 +1059,8 @@ const PATHS = {
 	push: ["M5 12 h11", "M12 8 l5 4 l-5 4"],
 	"twirl-cw": ["M12 4 a8 8 0 1 1 -7 4", "M5 8 l0 -4 l4 0"],
 	"twirl-ccw": ["M12 4 a8 8 0 1 0 7 4", "M19 8 l0 -4 l-4 0"],
-	pucker: [
-		"M5 5 l5 5",
-		"M19 5 l-5 5",
-		"M5 19 l5 -5",
-		"M19 19 l-5 -5"
-	],
-	bloat: [
-		"M10 10 l-5 -5",
-		"M14 10 l5 -5",
-		"M10 14 l-5 5",
-		"M14 14 l5 5"
-	],
+	pucker: ["M4 4 Q12 10 20 4 Q14 12 20 20 Q12 14 4 20 Q10 12 4 4 Z"],
+	bloat: ["M6 6 Q12 1 18 6 Q23 12 18 18 Q12 23 6 18 Q1 12 6 6 Z"],
 	turbulence: ["M3 9 C 6 5, 9 13, 12 9 S 18 5, 21 9", "M3 15 C 6 11, 9 19, 12 15 S 18 11, 21 15"],
 	reconstruct: ["M5 12 a7 7 0 1 1 2 5", "M5 17 l0 -4 l4 0"],
 	smooth: ["M4 14 C 8 8, 12 8, 16 14 S 20 16, 20 13"],
@@ -804,7 +1075,7 @@ const PATHS = {
 		"M6 19 h12"
 	]
 };
-function toolIcon(tool, size = 16) {
+function toolIcon(tool, size = "1.7em") {
 	return svg(size, ...PATHS[tool].map((d) => h("path", {
 		key: d,
 		d
@@ -812,6 +1083,8 @@ function toolIcon(tool, size = 16) {
 }
 //#endregion
 //#region src/Panel.ts
+/** The side padding Channel Mixer and the core panels give their content. */
+const PANEL_PADDING = { padding: 12 };
 const TOOLS = [
 	{
 		id: "push",
@@ -859,7 +1132,7 @@ function WarpPanel() {
 	const a = api();
 	const store = warpStore();
 	const Slider = a.components.Slider;
-	const { Button, tokens } = a.ui;
+	const { Button, Stack, tokens } = a.ui;
 	const brush = a.develop.brush.defaults;
 	const warpActive = store((s) => s.warpActive);
 	const tool = store((s) => s.tool);
@@ -872,19 +1145,14 @@ function WarpPanel() {
 	react.useEffect(() => {
 		if (warpActive && !held) store.getState().setWarpActive(false);
 	}, [warpActive, held]);
-	if (!warpActive) return h("div", { style: {
-		display: "flex",
-		flexDirection: "column",
-		gap: "8px",
-		padding: "8px"
-	} }, h(Button, {
+	if (!warpActive) return h(Stack, {
+		gap: 8,
+		style: PANEL_PADDING
+	}, h(Button, {
 		variant: "primary",
 		full: true,
 		onClick: () => store.getState().setWarpActive(true)
-	}, h("span", { style: {
-		fontSize: "14px",
-		lineHeight: 1
-	} }, "✎"), "Warp"), h(Button, {
+	}, h("span", { "aria-hidden": true }, "✎"), "Warp"), h(Button, {
 		variant: "secondary",
 		full: true,
 		onClick: () => void clearWarp()
@@ -894,7 +1162,9 @@ function WarpPanel() {
 		return h(Button, {
 			key: t.id,
 			variant: "secondary",
+			size: "sm",
 			active: selected,
+			"aria-pressed": selected,
 			full: true,
 			title: t.label,
 			onClick: () => store.getState().setTool(t.id)
@@ -903,10 +1173,8 @@ function WarpPanel() {
 			flexDirection: "column",
 			alignItems: "center",
 			justifyContent: "center",
-			gap: "3px",
-			fontSize: "9.5px",
-			lineHeight: 1
-		} }, toolIcon(t.id, 17), h("span", null, t.label)));
+			gap: "3px"
+		} }, toolIcon(t.id), h("span", null, t.label)));
 	};
 	const slider = (label, value, min, dflt, onChange) => react.createElement(Slider, {
 		label,
@@ -921,12 +1189,10 @@ function WarpPanel() {
 		},
 		onCommit: () => store.getState().setPreviewing(false)
 	});
-	return h("div", { style: {
-		display: "flex",
-		flexDirection: "column",
-		gap: "8px",
-		padding: "8px"
-	} }, h("div", {
+	return h(Stack, {
+		gap: 8,
+		style: PANEL_PADDING
+	}, h("div", {
 		title: "Drag on the image to warp",
 		style: {
 			display: "grid",
@@ -937,11 +1203,11 @@ function WarpPanel() {
 		height: "1px",
 		background: tokens.borderSubtle,
 		margin: "2px 0"
-	} }), slider("Size", size, 1, brush.size, (v) => store.getState().setSize(v)), slider("Feather", feather, 0, brush.feather, (v) => store.getState().setFeather(v)), slider("Density", density, 1, WARP_STRENGTH, (v) => store.getState().setDensity(v)), slider("Pressure", pressure, 0, 1, (v) => store.getState().setPressure(v)), slider("Rate", rate, 1, WARP_STRENGTH, (v) => store.getState().setRate(v)), h("div", { style: { marginTop: "4px" } }, h(Button, {
+	} }), h(Stack, { gap: 2 }, slider("Size", size, 1, brush.size, (v) => store.getState().setSize(v)), slider("Feather", feather, 0, brush.feather, (v) => store.getState().setFeather(v)), slider("Density", density, 1, WARP_STRENGTH, (v) => store.getState().setDensity(v)), slider("Pressure", pressure, 0, 1, (v) => store.getState().setPressure(v)), slider("Rate", rate, 1, WARP_STRENGTH, (v) => store.getState().setRate(v))), h(Button, {
 		variant: "secondary",
 		full: true,
 		onClick: () => store.getState().setWarpActive(false)
-	}, "Done")));
+	}, "Done"));
 }
 //#endregion
 //#region src/index.ts
@@ -953,12 +1219,16 @@ function activate(api) {
 	initRuntime(api);
 	initStore();
 	api.registerProcessingStage(buildStage());
-	api.setStageTextureProvider(STAGE_ID, FIELD_KEY, async (photoId) => {
-		const buf = await fieldFor(photoId);
+	api.setStageTextureProvider(STAGE_ID, FIELD_KEY, async (photoId, _signal, bag) => {
+		const buf = await fieldFor(photoId, bag);
 		return buf ? texture(buf) : null;
 	});
 	clear();
 	push();
+	api.registerCatalogHooks({
+		id: `${ID}.fields`,
+		onEditCommit: async ({ editState }) => edited(editState)
+	});
 	sync();
 	unsubscribe = subscribe();
 	unfollow = warpStore().subscribe((s, prev) => {
@@ -966,7 +1236,7 @@ function activate(api) {
 	});
 	api.registerKeybinding({
 		id: TOGGLE_ACTION,
-		label: "Image Warp",
+		label: "Toggle warp tool",
 		category: "Develop",
 		defaultCombo: "Shift+W",
 		handler: () => {

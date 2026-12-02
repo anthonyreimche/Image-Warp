@@ -10,6 +10,7 @@ import { WarpPanel } from "../src/Panel.ts";
 
 const Slider = function Slider() {};
 const Button = function Button() {};
+const Stack = function Stack() {};
 
 const react = {
   createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
@@ -33,11 +34,11 @@ function fakeStore(init) {
   return hook;
 }
 
-function mount() {
+function mount(active = true) {
   const api = {
     react,
     components: { Slider },
-    ui: { Button, tokens: { borderSubtle: "var(--color-border-subtle)" } },
+    ui: { Button, Stack, tokens: { borderSubtle: "var(--color-border-subtle)" } },
     develop: {
       brush: { defaults: { size: 0.08, feather: 0.5, opacity: 1, flow: 1 } },
       useCanvasToolHeld: () => true,
@@ -53,7 +54,7 @@ function mount() {
   };
   initRuntime(api);
   initStore();
-  warpStore().getState().setWarpActive(true);
+  warpStore().getState().setWarpActive(active);
 }
 
 function walk(node, visit) {
@@ -116,4 +117,79 @@ test("explains the drag in a tooltip, not panel text", () => {
     if (n.props?.title === "Drag on the image to warp") tip = n;
   });
   assert.notEqual(tip, null);
+});
+
+test("groups the brush sliders as the core panels do", () => {
+  mount();
+  let group = null;
+  walk(WarpPanel(), (n) => {
+    if (n.type === Stack && n.props.gap === 2) group = n;
+  });
+  assert.notEqual(group, null);
+  assert.deepEqual(
+    group.props.children.map((c) => c.props.label),
+    ["Size", "Feather", "Density", "Pressure", "Rate"],
+  );
+});
+
+test("leaves the type to the kit in both views", () => {
+  for (const active of [false, true]) {
+    mount(active);
+    const root = WarpPanel();
+    assert.equal(root.type, Stack);
+    walk(root, (n) => {
+      assert.equal(n.props?.style?.fontSize, undefined);
+      assert.equal(n.props?.style?.lineHeight, undefined);
+      assert.equal(n.props?.style?.marginTop, undefined);
+    });
+  }
+});
+
+test("draws the tool cells at the kit's small size", () => {
+  mount();
+  const cells = [];
+  walk(WarpPanel(), (n) => {
+    if (n.type === Button && n.props.title) cells.push(n.props.size);
+  });
+  assert.equal(cells.length, 10);
+  assert.ok(cells.every((size) => size === "sm"));
+});
+
+test("pads its content as the core panels do, in both views", () => {
+  for (const active of [false, true]) {
+    mount(active);
+    assert.deepEqual(WarpPanel().props.style, { padding: 12 });
+  }
+});
+
+test("marks the chosen tool pressed for assistive tech", () => {
+  mount();
+  warpStore().getState().setTool("bloat");
+  const pressed = {};
+  walk(WarpPanel(), (n) => {
+    if (n.type === Button && n.props.title) pressed[n.props.title] = n.props["aria-pressed"];
+  });
+  assert.equal(pressed.Bloat, true);
+  assert.equal(Object.values(pressed).filter(Boolean).length, 1);
+  assert.equal(pressed.Push, false);
+});
+
+test("sizes the tool icons with the text, so Larger text grows them too", () => {
+  mount();
+  const sizes = [];
+  walk(WarpPanel(), (n) => {
+    if (n.type === "svg") sizes.push([n.props.width, n.props.height]);
+  });
+  assert.equal(sizes.length, 10);
+  assert.ok(sizes.every(([w, h]) => typeof w === "string" && w.endsWith("em") && w === h));
+});
+
+test("draws Pucker and Bloat as different outlines: pinched in, puffed out", async () => {
+  const { toolIcon } = await import("../src/icons.ts");
+  mount();
+  const paths = (tool) => toolIcon(tool).props.children.map((c) => c.props.d);
+  const pucker = paths("pucker");
+  const bloat = paths("bloat");
+  assert.notDeepEqual(pucker, bloat);
+  for (const outline of [pucker, bloat]) assert.ok(outline.some((d) => /Z\s*$/i.test(d)), "a closed outline");
 });

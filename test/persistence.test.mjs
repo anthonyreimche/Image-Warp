@@ -8,6 +8,8 @@ import { commit, sync } from "../src/persistence.ts";
 const state = {
   photoId: null,
   paramBag: {},
+  history: [],
+  historyIndex: 0,
   setDynParams(patch) {
     state.paramBag = { ...state.paramBag, ...patch };
   },
@@ -19,7 +21,7 @@ let readPhotoData = () => Promise.resolve(null);
 
 initRuntime({
   react: {},
-  stores: { useDevelopStore: { getState: () => state } },
+  stores: { useDevelopStore: { getState: () => state }, useCatalogStore: { getState: () => ({ photos: [] }) } },
   setStageTexture(_stage, _key, tex) {
     uploads.push(tex ? Array.from(tex.data).some((v) => v !== 0) : null);
   },
@@ -29,9 +31,9 @@ initRuntime({
     getPhotoData: () => readPhotoData(),
   },
   ui: {
-    alertDialog(options) {
-      alerts.push(options);
-      return Promise.resolve();
+    notify(notice) {
+      alerts.push(notice);
+      return { update() {}, close() {} };
     },
   },
 });
@@ -83,6 +85,11 @@ test("a failed read leaves the photo unwarped and tells the person", async () =>
   assert.equal(uploads.at(-1), false);
   assert.equal(field.isEmpty(), true);
   assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].tone, "warning");
+  assert.equal(
+    alerts[0].message,
+    "Couldn't read the warp saved with this photo, so it's showing without it. A new warp stroke replaces the saved one.",
+  );
   assert.equal(errors.length, 1);
 });
 

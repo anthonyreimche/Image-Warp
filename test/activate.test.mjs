@@ -49,20 +49,22 @@ const stepBrush = (action, brush) => {
 const nav = { module: "library" };
 
 function fakeApi() {
-  const registered = { keys: [], panels: [], slots: [], tools: [], providers: {} };
+  const registered = { keys: [], panels: [], slots: [], tools: [], providers: {}, catalogHooks: [], drops: [] };
   const api = {
     react: {},
     registerProcessingStage() {},
     unregisterProcessingStage() {},
     setStageTexture() {},
     setStageTextureProvider: (stageId, key, provide) => void (registered.providers[`${stageId}.${key}`] = provide),
-    dropStageTextureVariants() {},
+    dropStageTextureVariants: (_stageId, _key, variant) => void registered.drops.push(variant),
+    registerCatalogHooks: (c) => void registered.catalogHooks.push(c),
     registerKeybinding: (c) => void registered.keys.push(c),
     registerSlot: (c) => void registered.slots.push(c),
     registerPanel: (c) => void registered.panels.push(c),
     stores: {
       create: fakeStore,
       useDevelopStore: fakeStore({ photoId: null, paramBag: {} }),
+      useCatalogStore: fakeStore({ photos: [{ id: "A" }, { id: "B" }] }),
     },
     navigation: { current: () => nav.module },
     develop: {
@@ -88,6 +90,7 @@ test("registers the panel and shortcut, with no overlay slot of its own", () => 
   activate(api);
   assert.deepEqual(registered.panels.map((p) => p.id), ["com.safelight.image-warp.panel"]);
   assert.deepEqual(registered.keys.map((k) => k.defaultCombo), ["Shift+W"]);
+  assert.equal(registered.keys[0].label, "Toggle warp tool", "a verb phrase, as its neighbours in Shortcuts are");
   assert.deepEqual(registered.slots, []);
 });
 
@@ -99,6 +102,23 @@ test("makes each photo's field on demand, and stops when deactivated", () => {
   assert.equal(typeof registered.providers["com.safelight.image-warp.warp.warpField"], "function");
   deactivate();
   assert.equal(registered.providers["com.safelight.image-warp.warp.warpField"], null);
+});
+
+// Paste Settings and presets in the Library change a photo that isn't open
+// after its thumbnail may have asked for its field, which Safelight then keeps.
+test("lets go of a photo's field when an edit outside Develop changes its warp", async () => {
+  const { api, registered } = fakeApi();
+  activate(api);
+  const provide = registered.providers["com.safelight.image-warp.warp.warpField"];
+  const own = { "com.safelight.image-warp.warp.fieldRev": 4, "com.safelight.image-warp.warp.fieldOwner": "B" };
+  await provide("B", new AbortController().signal, own);
+  assert.equal(registered.catalogHooks.length, 1);
+  const pasted = { "com.safelight.image-warp.warp.fieldRev": 9, "com.safelight.image-warp.warp.fieldOwner": "A" };
+  await registered.catalogHooks[0].onEditCommit({
+    photo: { id: "B" },
+    editState: { photoId: "B", currentIndex: 1, stack: [{ label: "Original", paramBag: {} }, { label: "Paste Settings", paramBag: pasted }] },
+  });
+  assert.deepEqual(registered.drops, ["B"]);
 });
 
 test("holds the canvas tool while the warp is armed and lets it go when off", () => {
@@ -174,4 +194,26 @@ test("the shortcut toggles the warp only in Develop with a photo open", () => {
   nav.module = "develop";
   toggle();
   assert.equal(warpStore().getState().warpActive, true);
+});
+
+test("the README names the app, the panel and the Warp button as Safelight shows them", async () => {
+  const { readFileSync } = await import("node:fs");
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  assert.equal(/SafeLight/.test(readme), false, "Safelight, not SafeLight");
+  assert.equal(/in the toolbar/.test(readme), false, "the Warp button is in the panel");
+  assert.match(readme, /\*\*Image Warp\*\* panel/);
+});
+
+test("the README lists the brush settings in the panel's order and says pastes and presets leave the warp out", async () => {
+  const { readFileSync } = await import("node:fs");
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../src/Panel.ts", import.meta.url), "utf8");
+  const sliders = [...panel.matchAll(/slider\("([^"]+)"/g)].map((m) => m[1]);
+  const brushLine = readme.split(/\n\n/).find((p) => p.startsWith("**Brush**")) ?? "";
+  const listed = [...brushLine.matchAll(/(?<!\*)\*([A-Z][a-z]+)\*(?!\*)/g)].map((m) => m[1]);
+  assert.deepEqual(listed, sliders);
+  assert.match(readme, /Paste settings/);
+  assert.match(readme, /presets/);
+  assert.equal(/carries no warp/.test(readme), false, "a ticked preset carries the warp's on/off switch and revision");
+  assert.match(readme, /virtual cop/, "says what a virtual copy shows");
 });

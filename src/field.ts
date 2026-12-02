@@ -20,19 +20,29 @@ const COUNT = N * N;
 // [du, dv, freeze, 0] per texel.
 const field = new Float32Array(COUNT * 4);
 let texVersion = 1;
-let empty = true;
 
 export function getField(): Float32Array {
   return field;
 }
 
+/** Whether nothing is warped or frozen. */
 export function isEmpty(): boolean {
-  return empty;
+  for (let i = 0; i < field.length; i += 4) {
+    if (field[i] !== 0 || field[i + 1] !== 0 || field[i + 2] !== 0) return false;
+  }
+  return true;
+}
+
+/** Whether anything is displaced: a frozen region alone moves nothing. */
+export function hasWarp(): boolean {
+  for (let i = 0; i < field.length; i += 4) {
+    if (field[i] !== 0 || field[i + 1] !== 0) return true;
+  }
+  return false;
 }
 
 export function clear(): void {
   field.fill(0);
-  empty = true;
 }
 
 /** Replace the whole field from a decoded buffer (length COUNT*4). */
@@ -43,7 +53,6 @@ export function setFrom(buf: Float32Array): void {
     field.fill(0);
     field.set(buf.subarray(0, Math.min(buf.length, field.length)));
   }
-  empty = false;
 }
 
 /** The photo whose variant holds the field as the brush edits it. */
@@ -99,6 +108,9 @@ const TWIRL_K = 5.0;
 const PUCKER_K = 10.0;
 const RELAX_K = 8.0; // reconstruct / smooth convergence speed
 const TURB_K = 0.6; // turbulence jitter magnitude (UV per second at full rate)
+// Restore reaches none only in the limit; a displacement below this (a tenth of
+// a pixel across a 10,000 px image) is none, so a restored field is empty again.
+const RESTORED = 1e-5;
 
 // Turbulence uses a smooth coherent noise field reseeded per stroke, so its
 // dabs build up an organic swirl instead of high-frequency speckle.
@@ -129,9 +141,10 @@ function noise(u: number, v: number, s: number): number {
   return (a * (1 - sx) + b * sx) * (1 - sy) + (c * (1 - sx) + d * sx) * sy;
 }
 
-export function stamp(o: StampOpts): void {
+/** Stamp one dab of `o.tool` into the field: whether it changed anything. */
+export function stamp(o: StampOpts): boolean {
   const { tool, cu, cv, rv, aspect, hardness, density, pressure } = o;
-  if (rv <= 0) return;
+  if (rv <= 0) return false;
 
   // Brush bounding box on the grid (u half-extent shrinks by aspect so the
   // footprint is a circle in image-pixel space, not an ellipse).
@@ -141,10 +154,10 @@ export function stamp(o: StampOpts): void {
   const gx1 = Math.min(N - 1, Math.ceil((cu + rU) * N));
   const gy0 = Math.max(0, Math.floor((cv - rV) * N));
   const gy1 = Math.min(N - 1, Math.ceil((cv + rV) * N));
-  if (gx1 < gx0 || gy1 < gy0) return;
+  if (gx1 < gx0 || gy1 < gy0) return false;
 
   const twirlSign = tool === "twirl-cw" ? 1 : -1;
-  let touched = false;
+  let changed = false;
 
   for (let gy = gy0; gy <= gy1; gy++) {
     const gv = (gy + 0.5) / N;
@@ -161,20 +174,21 @@ export function stamp(o: StampOpts): void {
       const idx = (gy * N + gx) * 4;
       const freeze = field[idx + 2];
 
-      if (tool === "freeze") {
-        field[idx + 2] = clamp01(freeze + fall * density * Math.max(o.flow, 0.04));
-        touched = true;
-        continue;
-      }
-      if (tool === "thaw") {
-        field[idx + 2] = clamp01(freeze - fall * density * Math.max(o.flow, 0.04));
-        touched = true;
+      if (tool === "freeze" || tool === "thaw") {
+        const step = fall * density * Math.max(o.flow, 0.04);
+        const next = clamp01(tool === "freeze" ? freeze + step : freeze - step);
+        if (next !== freeze) {
+          field[idx + 2] = next;
+          changed = true;
+        }
         continue;
       }
 
       const w = fall * density * pressure * (1 - freeze);
       if (w <= 0) continue;
 
+      const u0 = field[idx];
+      const v0 = field[idx + 1];
       switch (tool) {
         case "push":
           // Content follows the cursor: sample offset is the negated motion.
@@ -214,8 +228,8 @@ export function stamp(o: StampOpts): void {
         }
         case "reconstruct": {
           const k = clamp01(w * o.flow * RELAX_K);
-          field[idx] += (0 - field[idx]) * k;
-          field[idx + 1] += (0 - field[idx + 1]) * k;
+          field[idx] = restored(field[idx] * (1 - k));
+          field[idx + 1] = restored(field[idx + 1] * (1 - k));
           break;
         }
         case "smooth": {
@@ -227,10 +241,14 @@ export function stamp(o: StampOpts): void {
           break;
         }
       }
-      touched = true;
+      if (field[idx] !== u0 || field[idx + 1] !== v0) changed = true;
     }
   }
-  if (touched) empty = false;
+  return changed;
+}
+
+function restored(d: number): number {
+  return Math.abs(d) < RESTORED ? 0 : d;
 }
 
 function avg(gx: number, gy: number, ch: number): number {
@@ -260,27 +278,60 @@ function clamp01(v: number): number {
 }
 
 // ── Serialization (compact half-float sidecar) ───────────────────────────────
-// Layout: 12-byte header + size·size·3 half-floats (du, dv, freeze).
-//   [0..3] magic "IWRP"  [4] version=1  [5] channels=3
+// Layout: 12-byte header, then the field as half-floats.
+//   [0..3] magic "IWRP"  [4] version  [5] channels=3
 //   [6..7] size u16 LE   [8..11] rev u32 LE
+// Version 2 (written now): the du, dv and freeze planes one after another, as
+// runs of { zeros u32 LE, literals u32 LE, literal halves u16 LE × literals }.
+// Most of a field is zero, so a warp the size of a brush stays small.
+// Version 1 (Image Warp 1.2.0 and earlier): every texel's du, dv, freeze
+// interleaved, uncompressed.
 
 const MAGIC = 0x49575250; // "IWRP"
 const HEADER = 12;
+const WORDS = COUNT * 3;
+
+/** The field's halves, plane by plane. */
+function halves(): Uint16Array {
+  const out = new Uint16Array(WORDS);
+  for (let i = 0; i < COUNT; i++) {
+    const s = i * 4;
+    out[i] = f32ToF16(field[s]);
+    out[COUNT + i] = f32ToF16(field[s + 1]);
+    out[2 * COUNT + i] = f32ToF16(field[s + 2]);
+  }
+  return out;
+}
+
+/** Signed zero is a displacement of none: it runs with the zeros. */
+const isZero = (h: number): boolean => (h & 0x7fff) === 0;
 
 export function serialize(rev: number): Uint8Array {
-  const out = new Uint8Array(HEADER + COUNT * 3 * 2);
+  const words = halves();
+  const runs: { zeros: number; from: number; literals: number }[] = [];
+  let bodyBytes = 0;
+  let i = 0;
+  while (i < WORDS) {
+    const zeroStart = i;
+    while (i < WORDS && isZero(words[i])) i++;
+    const from = i;
+    while (i < WORDS && !isZero(words[i])) i++;
+    runs.push({ zeros: from - zeroStart, from, literals: i - from });
+    bodyBytes += 8 + (i - from) * 2;
+  }
+  const out = new Uint8Array(HEADER + bodyBytes);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, MAGIC, false);
-  out[4] = 1;
+  out[4] = 2;
   out[5] = 3;
   dv.setUint16(6, N, true);
   dv.setUint32(8, rev >>> 0, true);
   let o = HEADER;
-  for (let i = 0; i < COUNT; i++) {
-    const s = i * 4;
-    dv.setUint16(o, f32ToF16(field[s]), true); o += 2;
-    dv.setUint16(o, f32ToF16(field[s + 1]), true); o += 2;
-    dv.setUint16(o, f32ToF16(field[s + 2]), true); o += 2;
+  for (const { zeros, from, literals } of runs) {
+    dv.setUint32(o, zeros, true);
+    dv.setUint32(o + 4, literals, true);
+    o += 8;
+    for (let k = 0; k < literals; k++, o += 2) dv.setUint16(o, words[from + k], true);
   }
   return out;
 }
@@ -288,18 +339,50 @@ export function serialize(rev: number): Uint8Array {
 export interface ParsedField {
   rev: number;
   buf: Float32Array;
+  /** Written by Image Warp 1.2.0 or earlier (version 1). */
+  legacy: boolean;
 }
 
-/** Decode a serialized field, or null if the bytes aren't a field of this size. */
+/** Decode a serialized field, or null if the bytes aren't a whole field of
+ *  this size. */
 export function parse(bytes: Uint8Array): ParsedField | null {
   if (bytes.length < HEADER) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (dv.getUint32(0, false) !== MAGIC) return null;
-  if (bytes[4] !== 1 || bytes[5] !== 3) return null;
-  const size = dv.getUint16(6, true);
-  if (size !== N) return null;
+  if (bytes[5] !== 3 || dv.getUint16(6, true) !== N) return null;
   const rev = dv.getUint32(8, true);
-  if (bytes.length < HEADER + COUNT * 3 * 2) return null;
+  const buf =
+    bytes[4] === 2 ? parseRuns(dv) : bytes[4] === 1 ? parseInterleaved(dv) : null;
+  return buf ? { rev, buf, legacy: bytes[4] === 1 } : null;
+}
+
+function parseRuns(dv: DataView): Float32Array | null {
+  const words = new Uint16Array(WORDS);
+  let w = 0;
+  let o = HEADER;
+  while (w < WORDS) {
+    if (o + 8 > dv.byteLength) return null;
+    const zeros = dv.getUint32(o, true);
+    const literals = dv.getUint32(o + 4, true);
+    o += 8;
+    if (zeros > WORDS - w || literals > WORDS - w - zeros) return null;
+    if (o + literals * 2 > dv.byteLength) return null;
+    w += zeros;
+    for (let k = 0; k < literals; k++, o += 2) words[w++] = dv.getUint16(o, true);
+  }
+  if (o !== dv.byteLength) return null;
+  const buf = new Float32Array(COUNT * 4);
+  for (let i = 0; i < COUNT; i++) {
+    const s = i * 4;
+    buf[s] = f16ToF32(words[i]);
+    buf[s + 1] = f16ToF32(words[COUNT + i]);
+    buf[s + 2] = f16ToF32(words[2 * COUNT + i]);
+  }
+  return buf;
+}
+
+function parseInterleaved(dv: DataView): Float32Array | null {
+  if (dv.byteLength < HEADER + WORDS * 2) return null;
   const buf = new Float32Array(COUNT * 4);
   let o = HEADER;
   for (let i = 0; i < COUNT; i++) {
@@ -308,7 +391,7 @@ export function parse(bytes: Uint8Array): ParsedField | null {
     buf[s + 1] = f16ToF32(dv.getUint16(o, true)); o += 2;
     buf[s + 2] = f16ToF32(dv.getUint16(o, true)); o += 2;
   }
-  return { rev, buf };
+  return buf;
 }
 
 // IEEE-754 half-float conversions.

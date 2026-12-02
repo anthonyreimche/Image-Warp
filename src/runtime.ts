@@ -3,12 +3,9 @@
 // elements with createElement (no JSX), so nothing external needs resolving at
 // bundle time.
 
-import type { SafelightAPI } from "./safelight";
+import type { ComponentType, ReactElement, ReactNode, ReactRuntime, SafelightAPI } from "./safelight";
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type ReactNS = any;
-
-let _react: ReactNS | null = null;
+let _react: ReactRuntime | null = null;
 let _api: SafelightAPI | null = null;
 
 export function initRuntime(api: SafelightAPI): void {
@@ -23,13 +20,11 @@ export function api(): SafelightAPI {
 }
 
 /** The app's React namespace (createElement, useState, useEffect, useRef, …). */
-export function R(): ReactNS {
+export function R(): ReactRuntime {
   if (!_react) throw new Error("[image-warp] runtime used before activate()");
   return _react;
 }
 
-/** createElement shorthand. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function h(type: any, props?: any, ...children: any[]): any {
+export function h(type: string | ComponentType, props?: object | null, ...children: ReactNode[]): ReactElement {
   return R().createElement(type, props, ...children);
 }
