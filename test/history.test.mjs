@@ -22,8 +22,11 @@ const state = {
   setDynParam(key, value) {
     state.paramBag = { ...state.paramBag, [key]: value };
   },
-  async commitEdit(label) {
-    state.history = [...state.history.slice(0, state.historyIndex + 1), { label, paramBag: { ...state.paramBag } }];
+  async commitEdit(label, options) {
+    state.history = [
+      ...state.history.slice(0, state.historyIndex + 1),
+      { label, detail: options?.detail, paramBag: { ...state.paramBag } },
+    ];
     state.historyIndex = state.history.length - 1;
   },
 };
@@ -86,6 +89,21 @@ beforeEach(() => {
   state.history = [{ label: "Original", paramBag: {} }];
   state.historyIndex = 0;
   notices.length = 0;
+});
+
+test("each step says what it did, in place of the field's revision numbers", async () => {
+  const p = await reload();
+  stroke(5, 0.1);
+  await p.commit("Warp");
+  await p.clearWarp();
+  assert.deepEqual(
+    state.history.map((h) => [h.label, h.detail]),
+    [
+      ["Original", undefined],
+      ["Warp", "Brush stroke"],
+      ["Clear warp", "Warp cleared"],
+    ],
+  );
 });
 
 test("undoing Clear warp brings the warp back, still there after a reload", async () => {

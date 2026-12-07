@@ -90,5 +90,5 @@ the undone steps, until Safelight lets extensions know about it.
 
 ## Requires
 
-Safelight **3.2.8+** (for the per-photo blob API, the `geometry`-phase
+Safelight **3.2.10+** (for the per-photo blob API, the `geometry`-phase
 extension stage). MIT licensed.

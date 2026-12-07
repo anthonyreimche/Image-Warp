@@ -1,7 +1,7 @@
 {
   "name": "safelight-image-warp",
   "private": true,
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Interactive warp for the Develop module: push, twirl, pucker, bloat, turbulence, restore, smooth, and a freeze mask. Applied non-destructively as a GPU coordinate displacement, so it flows through tone mapping, thumbnails, and export.",
   "type": "module",
   "scripts": {

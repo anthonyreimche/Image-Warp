@@ -39,7 +39,7 @@ export interface DevelopStoreState {
   historyIndex: number;
   setDynParam(key: string, value: unknown): void;
   setDynParams(patch: Record<string, unknown>): void;
-  commitEdit(label: string): Promise<void>;
+  commitEdit(label: string, options?: CommitOptions): Promise<void>;
 }
 
 /** A catalogue record, as far as the warp reads it. */
@@ -135,6 +135,12 @@ export type GlslType =
   | "ivec2" | "ivec3" | "ivec4"
   | "mat3" | "mat4"
   | "sampler2D";
+
+/** A commit's options (Safelight 3.2.10). */
+export interface CommitOptions {
+  /** What the step did, in one line; History shows it in place of the values. */
+  detail?: string;
+}
 
 export interface UniformDeclaration {
   key: string;

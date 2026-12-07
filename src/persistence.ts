@@ -171,7 +171,7 @@ export async function commit(label: string): Promise<void> {
     [FIELD_OWNER_PARAM]: photoId,
     [ENABLED_PARAM]: field.hasWarp() ? 1 : 0,
   });
-  await devStore().getState().commitEdit(label);
+  await devStore().getState().commitEdit(label, { detail: "Brush stroke" });
 }
 
 /** Wipe the warp on the current photo and checkpoint it, unless it has none.
@@ -194,7 +194,7 @@ export async function clearWarp(): Promise<void> {
     [FIELD_REV_PARAM]: 0,
     [ENABLED_PARAM]: 0,
   });
-  await devStore().getState().commitEdit("Clear warp");
+  await devStore().getState().commitEdit("Clear warp", { detail: "Warp cleared" });
 }
 
 /** Reflect the current photo + its fieldRev into the live field + GPU texture.
