@@ -43,6 +43,7 @@ function mount(active = true) {
       brush: { defaults: { size: 0.08, feather: 0.5, opacity: 1, flow: 1 } },
       useCanvasToolHeld: () => true,
     },
+    i18n: { useT: () => (key) => key },
     stores: {
       create: (init) => {
         let hook;

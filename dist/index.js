@@ -599,7 +599,7 @@ async function commit(label) {
 		[FIELD_OWNER_PARAM]: photoId,
 		[ENABLED_PARAM]: hasWarp() ? 1 : 0
 	});
-	await devStore().getState().commitEdit(label);
+	await devStore().getState().commitEdit(label, { detail: "Brush stroke" });
 }
 /** Wipe the warp on the current photo and checkpoint it, unless it has none.
 *  The cleared steps keep their sidecars, so undoing the clear brings them back. */
@@ -621,7 +621,7 @@ async function clearWarp() {
 		[FIELD_REV_PARAM]: 0,
 		[ENABLED_PARAM]: 0
 	});
-	await devStore().getState().commitEdit("Clear warp");
+	await devStore().getState().commitEdit("Clear warp", { detail: "Warp cleared" });
 }
 /** Reflect the current photo + its fieldRev into the live field + GPU texture.
 *  Idempotent; safe to call often. */
@@ -691,9 +691,9 @@ function warnUnread(photoId, step) {
 	});
 }
 function unreadMessage(photoId, step) {
-	if (step.owner === photoId) return "Couldn't read the warp saved with this photo, so it's showing without it. A new warp stroke replaces the saved one.";
-	const [from, whose] = step.owner === rootOf(photoId) ? ["the master photo", "the master's"] : ["a virtual copy of this photo", "the copy's"];
-	return `Couldn't read the warp this step takes from ${from}, so it's showing without it. A new warp stroke makes a warp of this photo's own and leaves ${whose} as it is.`;
+	const { t } = api().i18n;
+	if (step.owner === photoId) return t("Couldn't read the warp saved with this photo, so it's showing without it. A new warp stroke replaces the saved one.");
+	return step.owner === rootOf(photoId) ? t("Couldn't read the warp this step takes from the master photo, so it's showing without it. A new warp stroke makes a warp of this photo's own and leaves the master's as it is.") : t("Couldn't read the warp this step takes from a virtual copy of this photo, so it's showing without it. A new warp stroke makes a warp of this photo's own and leaves the copy's as it is.");
 }
 /** Revision `rev` of photo `photoId`'s field, read from its sidecars. A step
 *  saved before each step had a sidecar of its own (Image Warp 1.2.0 and
@@ -1133,6 +1133,7 @@ function WarpPanel() {
 	const store = warpStore();
 	const Slider = a.components.Slider;
 	const { Button, Stack, tokens } = a.ui;
+	const t = a.i18n.useT();
 	const brush = a.develop.brush.defaults;
 	const warpActive = store((s) => s.warpActive);
 	const tool = store((s) => s.tool);
@@ -1152,32 +1153,32 @@ function WarpPanel() {
 		variant: "primary",
 		full: true,
 		onClick: () => store.getState().setWarpActive(true)
-	}, h("span", { "aria-hidden": true }, "✎"), "Warp"), h(Button, {
+	}, h("span", { "aria-hidden": true }, "✎"), t("Warp")), h(Button, {
 		variant: "secondary",
 		full: true,
 		onClick: () => void clearWarp()
-	}, "Clear warp"));
-	const toolButton = (t) => {
-		const selected = tool === t.id;
+	}, t("Clear warp")));
+	const toolButton = (option) => {
+		const selected = tool === option.id;
 		return h(Button, {
-			key: t.id,
+			key: option.id,
 			variant: "secondary",
 			size: "sm",
 			active: selected,
 			"aria-pressed": selected,
 			full: true,
-			title: t.label,
-			onClick: () => store.getState().setTool(t.id)
+			title: t(option.label),
+			onClick: () => store.getState().setTool(option.id)
 		}, h("span", { style: {
 			display: "flex",
 			flexDirection: "column",
 			alignItems: "center",
 			justifyContent: "center",
 			gap: "3px"
-		} }, toolIcon(t.id), h("span", null, t.label)));
+		} }, toolIcon(option.id), h("span", null, t(option.label))));
 	};
 	const slider = (label, value, min, dflt, onChange) => react.createElement(Slider, {
-		label,
+		label: t(label),
 		value: Math.round(value * 100),
 		min,
 		max: label === "Size" ? 50 : 100,
@@ -1193,7 +1194,7 @@ function WarpPanel() {
 		gap: 8,
 		style: PANEL_PADDING
 	}, h("div", {
-		title: "Drag on the image to warp",
+		title: t("Drag on the image to warp"),
 		style: {
 			display: "grid",
 			gridTemplateColumns: "repeat(2, 1fr)",
@@ -1207,7 +1208,7 @@ function WarpPanel() {
 		variant: "secondary",
 		full: true,
 		onClick: () => store.getState().setWarpActive(false)
-	}, "Done"));
+	}, t("Done")));
 }
 //#endregion
 //#region src/index.ts

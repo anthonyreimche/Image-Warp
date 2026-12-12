@@ -88,7 +88,11 @@ a notice says so.
 A step's sidecar stays on disk when an edit made outside Image Warp replaces
 the undone steps, until Safelight lets extensions know about it.
 
+## Languages
+
+From 1.3.0, on Safelight 3.2.11 or newer, the panel, its notices and the shortcut's name follow Safelight's language: English, French, German, Simplified Chinese and Traditional Chinese. The translations are in `locales/`, keyed by the English text. Undo's step names stay in English, because they are saved with the edit.
+
 ## Requires
 
-Safelight **3.2.10+** (for the per-photo blob API, the `geometry`-phase
-extension stage). MIT licensed.
+Safelight **3.2.11+** (for the per-photo blob API, the `geometry`-phase
+extension stage, and translations). MIT licensed.

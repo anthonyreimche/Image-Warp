@@ -52,6 +52,7 @@ initRuntime({
       return { update() {}, close() {} };
     },
   },
+  i18n: { t: (key) => key },
 });
 
 let loads = 0;

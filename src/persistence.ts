@@ -272,13 +272,13 @@ function warnUnread(photoId: string, step: Step): void {
 }
 
 function unreadMessage(photoId: string, step: Step): string {
+  const { t } = api().i18n;
   if (step.owner === photoId) {
-    return "Couldn't read the warp saved with this photo, so it's showing without it. A new warp stroke replaces the saved one.";
+    return t("Couldn't read the warp saved with this photo, so it's showing without it. A new warp stroke replaces the saved one.");
   }
-  const [from, whose] = step.owner === rootOf(photoId)
-    ? ["the master photo", "the master's"]
-    : ["a virtual copy of this photo", "the copy's"];
-  return `Couldn't read the warp this step takes from ${from}, so it's showing without it. A new warp stroke makes a warp of this photo's own and leaves ${whose} as it is.`;
+  return step.owner === rootOf(photoId)
+    ? t("Couldn't read the warp this step takes from the master photo, so it's showing without it. A new warp stroke makes a warp of this photo's own and leaves the master's as it is.")
+    : t("Couldn't read the warp this step takes from a virtual copy of this photo, so it's showing without it. A new warp stroke makes a warp of this photo's own and leaves the copy's as it is.");
 }
 
 interface FoundStep {

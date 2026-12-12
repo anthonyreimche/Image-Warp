@@ -1,14 +1,14 @@
 {
   "name": "safelight-image-warp",
   "private": true,
-  "version": "1.2.2",
+  "version": "1.3.0",
   "description": "Interactive warp for the Develop module: push, twirl, pucker, bloat, turbulence, restore, smooth, and a freeze mask. Applied non-destructively as a GPU coordinate displacement, so it flows through tone mapping, thumbnails, and export.",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
     "install-local": "node scripts/install.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --import ./test/resolve-ts.mjs --test test/activate.test.mjs test/field.test.mjs test/history.test.mjs test/outside-develop.test.mjs test/overlay.test.mjs test/persistence.test.mjs test/per-photo.test.mjs test/panel.test.mjs"
+    "test": "node --experimental-strip-types --import ./test/resolve-ts.mjs --test test/activate.test.mjs test/field.test.mjs test/history.test.mjs test/outside-develop.test.mjs test/overlay.test.mjs test/persistence.test.mjs test/per-photo.test.mjs test/panel.test.mjs test/i18n.test.mjs"
   },
   "devDependencies": {
     "rolldown": "^1.1.3",

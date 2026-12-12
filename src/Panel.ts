@@ -28,6 +28,7 @@ export function WarpPanel() {
 	const Slider = a.components.Slider;
 
 	const { Button, Stack, tokens } = a.ui;
+	const t = a.i18n.useT();
 	const brush = a.develop.brush.defaults;
 
 	const warpActive: boolean = store((s) => s.warpActive);
@@ -57,29 +58,29 @@ export function WarpPanel() {
 				},
 				// The mask brush's glyph, so the warp brush reads consistently.
 				h("span", { "aria-hidden": true }, "✎"),
-				"Warp",
+				t("Warp"),
 			),
 			h(
 				Button,
 				{ variant: "secondary", full: true, onClick: () => void clearWarp() },
-				"Clear warp",
+				t("Clear warp"),
 			),
 		);
 	}
 
-	const toolButton = (t: { id: WarpTool; label: string }) => {
-		const selected = tool === t.id;
+	const toolButton = (option: { id: WarpTool; label: string }) => {
+		const selected = tool === option.id;
 		return h(
 			Button,
 			{
-				key: t.id,
+				key: option.id,
 				variant: "secondary",
 				size: "sm",
 				active: selected,
 				"aria-pressed": selected,
 				full: true,
-				title: t.label,
-				onClick: () => store.getState().setTool(t.id),
+				title: t(option.label),
+				onClick: () => store.getState().setTool(option.id),
 			},
 			h(
 				"span",
@@ -92,8 +93,8 @@ export function WarpPanel() {
 						gap: "3px",
 					},
 				},
-				toolIcon(t.id),
-				h("span", null, t.label),
+				toolIcon(option.id),
+				h("span", null, t(option.label)),
 			),
 		);
 	};
@@ -106,7 +107,7 @@ export function WarpPanel() {
 		onChange: (v: number) => void,
 	) =>
 		react.createElement(Slider, {
-			label,
+			label: t(label),
 			value: Math.round(value * 100),
 			min,
 			max: label === "Size" ? 50 : 100,
@@ -127,7 +128,7 @@ export function WarpPanel() {
 		h(
 			"div",
 			{
-				title: "Drag on the image to warp",
+				title: t("Drag on the image to warp"),
 				style: {
 					display: "grid",
 					gridTemplateColumns: "repeat(2, 1fr)",
@@ -162,7 +163,7 @@ export function WarpPanel() {
 				full: true,
 				onClick: () => store.getState().setWarpActive(false),
 			},
-			"Done",
+			t("Done"),
 		),
 	);
 }
